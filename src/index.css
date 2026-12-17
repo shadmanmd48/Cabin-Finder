@@ -1,0 +1,97 @@
+@import "tailwindcss";
+
+@theme {
+  --color-ink-navy: #0B1530;
+  --color-ink-elevated: #122147;
+  --color-primary: #1F4FD8;
+  --color-amber: #F5B323;
+  --color-amber-tint: #FFF4D6;
+  --color-amber-text: #7C5800;
+  --color-amber-border: #F5D076;
+  --color-surface: #F6F7FB;
+  --color-card-white: #FFFFFF;
+  --color-text-primary: #0E1220;
+  --color-text-secondary: #5B6476;
+  --color-border: #E4E7F0;
+  --color-success: #12833C;
+  --color-surface-muted: #EEF0F6;
+  --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+}
+
+@layer base {
+  html,
+  body {
+    font-family: var(--font-sans);
+    overflow-x: hidden;
+  }
+}
+
+/* Airy sky-blue and luminous white cloud gradient (inspired by reference) */
+.landing-gradient {
+  background-color: #e8f5ff;
+  background-image:
+    radial-gradient(ellipse 60% 45% at 82% 24%, rgba(255, 255, 255, 0.92) 0%, rgba(255, 255, 255, 0) 70%),
+    radial-gradient(ellipse 50% 40% at 18% 72%, rgba(255, 255, 255, 0.85) 0%, rgba(255, 255, 255, 0) 72%),
+    radial-gradient(ellipse 75% 55% at 50% 100%, #ffffff 0%, rgba(255, 255, 255, 0.65) 45%, transparent 80%),
+    linear-gradient(180deg, #7ec8ff 0%, #aee0ff 34%, #daf0ff 68%, #f8fcff 100%);
+}
+
+@keyframes driftLeft {
+  0% {
+    transform: translateX(0);
+  }
+  100% {
+    transform: translateX(-50%);
+  }
+}
+
+@keyframes driftRight {
+  0% {
+    transform: translateX(-50%);
+  }
+  100% {
+    transform: translateX(0);
+  }
+}
+
+.animate-drift-left {
+  animation: driftLeft 32s linear infinite;
+  will-change: transform;
+}
+
+.animate-drift-right {
+  animation: driftRight 36s linear infinite;
+  will-change: transform;
+}
+
+.marquee-wrapper:hover .animate-drift-left,
+.marquee-wrapper:hover .animate-drift-right {
+  animation-play-state: paused;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-drift-left,
+  .animate-drift-right {
+    animation: none;
+  }
+}
+
+.wall-mask {
+  -webkit-mask-image:
+    linear-gradient(to bottom, transparent 0%, black 12%, black 85%, transparent 100%),
+    linear-gradient(to right, transparent 0%, black 10%, black 90%, transparent 100%);
+  -webkit-mask-composite: source-in;
+  mask-image:
+    linear-gradient(to bottom, transparent 0%, black 12%, black 85%, transparent 100%),
+    linear-gradient(to right, transparent 0%, black 10%, black 90%, transparent 100%);
+  mask-composite: intersect;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
