@@ -7,8 +7,18 @@ const app = express();
 
 app.use(express.json({ limit: '250kb' }));
 
-const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || 'saisiddharthvooka@gmail.com').toLowerCase();
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'vSs@11182007';
+const DEFAULT_ADMINS = {
+  'saisiddharthvooka@gmail.com': 'vSs@11182007',
+  'shadmanmd48@gmail.com': 'Shadman@1118',
+};
+
+function getAdminMap() {
+  const map = new Map(Object.entries(DEFAULT_ADMINS));
+  if (process.env.ADMIN_EMAIL && process.env.ADMIN_PASSWORD) {
+    map.set(process.env.ADMIN_EMAIL.trim().toLowerCase(), process.env.ADMIN_PASSWORD);
+  }
+  return map;
+}
 
 function getTokenSecret() {
   return (
@@ -57,7 +67,8 @@ function requireAdmin(req, res, next) {
   const auth = req.headers.authorization || '';
   const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
   const session = verifyAdminToken(token);
-  if (!session || session.email.toLowerCase() !== ADMIN_EMAIL) {
+  const admins = getAdminMap();
+  if (!session || !admins.has(session.email.toLowerCase())) {
     return res.status(401).json({ error: 'Admin authentication required' });
   }
   req.admin = session;
@@ -440,16 +451,18 @@ app.post('/api/faculty/:id/report', async (req, res) => {
 app.post('/api/admin/login', (req, res) => {
   const email = String(req.body?.email || '').trim().toLowerCase();
   const password = String(req.body?.password || '');
+  const admins = getAdminMap();
+  const expectedPassword = admins.get(email);
 
-  if (email !== ADMIN_EMAIL || password !== ADMIN_PASSWORD) {
+  if (!expectedPassword || password !== expectedPassword) {
     return res.status(401).json({ error: 'Invalid admin email or password' });
   }
 
-  const token = signAdminToken(ADMIN_EMAIL);
+  const token = signAdminToken(email);
   return res.json({
     ok: true,
     token,
-    admin: { email: ADMIN_EMAIL },
+    admin: { email },
   });
 });
 
