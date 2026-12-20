@@ -5,17 +5,72 @@ import { ensureDbReady, getPool, mapFacultyRow } from './db.js';
 
 const app = express();
 
+app.disable('x-powered-by');
 app.use(express.json({ limit: '250kb' }));
 
-const DEFAULT_ADMINS = {
-  'saisiddharthvooka@gmail.com': 'vSs@11182007',
-  'shadmanmd48@gmail.com': 'Shadman@1118',
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  if (req.path.startsWith('/api/admin')) {
+    res.setHeader('Cache-Control', 'no-store');
+  }
+  next();
+});
+
+const EPHEMERAL_FALLBACK_SECRET = crypto.randomBytes(32).toString('hex');
+
+const ADMIN_HASHES = {
+  'saisiddharthvooka@gmail.com':
+    'a47f39a50ac8bca347126f6d4f00a499:d29f7498c27a880ef8c3790cfd5c3230016745c7e62115c1114ac341b9cca139b9fc3f8a8c7afc7592720f2f9c75f100cc605785b781bab5ab5e47b8bd521de2',
+  'shadmanmd48@gmail.com':
+    'aa9b8da8e96a301d8b621acf6b23d4a3:6d194d1eab5cea7d6a83113167cf0b42d2548002f1a486eefb6731c212e72752c49a03b59119d3ccc2b4a55d3d73d0e0114e670fa0756edce4f44c907a101a2e',
 };
 
+const rateLimitStore = new Map();
+
+function createRateLimiter(bucket, maxRequests, windowMs) {
+  return (req, res, next) => {
+    const ip =
+      String(req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'unknown')
+        .split(',')[0]
+        .trim();
+    const key = `${bucket}:${ip}`;
+    const now = Date.now();
+    const entry = rateLimitStore.get(key);
+
+    if (!entry || now > entry.resetAt) {
+      rateLimitStore.set(key, { count: 1, resetAt: now + windowMs });
+      return next();
+    }
+
+    if (entry.count >= maxRequests) {
+      return res.status(429).json({ error: 'Too many requests. Please try again later.' });
+    }
+
+    entry.count += 1;
+    return next();
+  };
+}
+
+const loginLimiter = createRateLimiter('login', 10, 15 * 60 * 1000);
+const submitLimiter = createRateLimiter('submit', 10, 15 * 60 * 1000);
+
+function verifyPasswordHash(password, storedHash) {
+  const [salt, keyHex] = String(storedHash).split(':');
+  if (!salt || !keyHex) return false;
+  const derived = crypto.scryptSync(password, salt, 64);
+  const expected = Buffer.from(keyHex, 'hex');
+  return derived.length === expected.length && crypto.timingSafeEqual(derived, expected);
+}
+
 function getAdminMap() {
-  const map = new Map(Object.entries(DEFAULT_ADMINS));
+  const map = new Map(Object.entries(ADMIN_HASHES).map(([e, h]) => [e, { kind: 'hash', value: h }]));
   if (process.env.ADMIN_EMAIL && process.env.ADMIN_PASSWORD) {
-    map.set(process.env.ADMIN_EMAIL.trim().toLowerCase(), process.env.ADMIN_PASSWORD);
+    map.set(process.env.ADMIN_EMAIL.trim().toLowerCase(), {
+      kind: 'plain',
+      value: process.env.ADMIN_PASSWORD,
+    });
   }
   return map;
 }
@@ -25,7 +80,7 @@ function getTokenSecret() {
     process.env.ADMIN_TOKEN_SECRET ||
     process.env.NEON_REALTIME_SECRET ||
     process.env.DATABASE_URL ||
-    'srm-faculty-finder-admin-secret'
+    EPHEMERAL_FALLBACK_SECRET
   );
 }
 
@@ -232,7 +287,7 @@ app.get('/api/faculty', async (req, res) => {
   }
 });
 
-app.post('/api/faculty', async (req, res) => {
+app.post('/api/faculty', submitLimiter, async (req, res) => {
   try {
     await ensureDbReady();
     const body = req.body || {};
@@ -448,13 +503,24 @@ app.post('/api/faculty/:id/report', async (req, res) => {
 });
 
 // Admin authentication and review endpoints
-app.post('/api/admin/login', (req, res) => {
+app.post('/api/admin/login', loginLimiter, (req, res) => {
   const email = String(req.body?.email || '').trim().toLowerCase();
   const password = String(req.body?.password || '');
   const admins = getAdminMap();
-  const expectedPassword = admins.get(email);
+  const record = admins.get(email);
 
-  if (!expectedPassword || password !== expectedPassword) {
+  let valid = false;
+  if (record) {
+    if (record.kind === 'hash') {
+      valid = verifyPasswordHash(password, record.value);
+    } else {
+      const a = Buffer.from(password);
+      const b = Buffer.from(record.value);
+      valid = a.length === b.length && crypto.timingSafeEqual(a, b);
+    }
+  }
+
+  if (!valid) {
     return res.status(401).json({ error: 'Invalid admin email or password' });
   }
 

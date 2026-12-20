@@ -17,7 +17,7 @@ export function getPool() {
       connectionString,
       max: 5,
       ssl: connectionString.includes('sslmode=require')
-        ? { rejectUnauthorized: false }
+        ? { rejectUnauthorized: true }
         : undefined,
     });
     attachDatabasePool(pool);

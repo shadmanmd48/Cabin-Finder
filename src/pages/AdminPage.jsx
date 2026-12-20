@@ -142,7 +142,7 @@ export default function AdminPage() {
                   type="email"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
-                  placeholder="saisiddharthvooka@gmail.com"
+                  placeholder="Enter admin email"
                   className="w-full rounded-xl border border-sky-200 px-3.5 py-2.5 text-sm text-ink-navy focus:border-primary focus:ring-1 focus:ring-primary"
                 />
               </div>
