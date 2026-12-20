@@ -6,13 +6,14 @@ import {
   Building2,
   ChevronRight,
   MapPin,
+  Plus,
   Search,
   X,
 } from 'lucide-react';
 import Navbar from '../components/common/Navbar';
 import FacultyAvatar from '../components/common/FacultyAvatar';
 import { BUILDINGS, DEPARTMENTS, FACULTY_LIST } from '../data/facultyData';
-import { fetchFacultyList } from '../utils/api';
+import { createFaculty, fetchFacultyList } from '../utils/api';
 import { getSavedIds, toggleSaved } from '../utils/storage';
 
 const QUICK_BLOCKS = [
@@ -40,6 +41,22 @@ export default function DirectoryPage() {
   const [facultyList, setFacultyList] = useState(FACULTY_LIST);
   const [savedOnly, setSavedOnly] = useState(() => location.hash === '#saved');
   const [savedIds, setSavedIds] = useState(() => getSavedIds());
+  const [uploadOpen, setUploadOpen] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [uploadError, setUploadError] = useState('');
+  const [uploadForm, setUploadForm] = useState({
+    name: '',
+    designation: 'Assistant Professor',
+    department: 'CINTEL',
+    building: 'Tech Park 1',
+    floor: '',
+    cabin: '',
+    availability: 'Available now · Mon to Fri, 10:00 AM to 4:00 PM',
+    phone: '',
+    email: '',
+    about: '',
+    tags: '',
+  });
 
   useEffect(() => {
     let active = true;
@@ -123,6 +140,37 @@ export default function DirectoryPage() {
     searchInputRef.current?.blur();
   };
 
+  const handleUploadSubmit = async (e) => {
+    e.preventDefault();
+    if (submitting) return;
+    setUploadError('');
+    setSubmitting(true);
+    try {
+      const created = await createFaculty(uploadForm);
+      if (created) {
+        setFacultyList((prev) => [...prev, created]);
+        setUploadOpen(false);
+        setUploadForm({
+          name: '',
+          designation: 'Assistant Professor',
+          department: 'CINTEL',
+          building: 'Tech Park 1',
+          floor: '',
+          cabin: '',
+          availability: 'Available now · Mon to Fri, 10:00 AM to 4:00 PM',
+          phone: '',
+          email: '',
+          about: '',
+          tags: '',
+        });
+      }
+    } catch (err) {
+      setUploadError(err.message || 'Could not save faculty profile');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   return (
     <div className="min-h-screen directory-gradient text-text-primary flex flex-col overflow-x-hidden">
       <Navbar
@@ -152,6 +200,16 @@ export default function DirectoryPage() {
             <p className="text-xs sm:text-sm text-text-secondary">
               Search instantly by faculty name, cabin number, floor, building, or research area.
             </p>
+            <div className="pt-1 flex justify-center">
+              <button
+                type="button"
+                onClick={() => setUploadOpen(true)}
+                className="inline-flex items-center gap-1.5 rounded-full bg-white border border-sky-200 px-4 py-1.5 text-xs font-semibold text-primary hover:bg-sky-50 transition-colors shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+              >
+                <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Add faculty cabin</span>
+              </button>
+            </div>
           </div>
 
           {/* Primary Search Pill (Highlight Feature) */}
@@ -436,6 +494,182 @@ export default function DirectoryPage() {
           </div>
         </section>
       </main>
+
+      {uploadOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-ink-navy/50 backdrop-blur-xs flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="upload-modal-title"
+        >
+          <div className="w-full max-w-lg rounded-2xl bg-white border border-sky-100 shadow-2xl p-6 max-h-[90vh] overflow-y-auto">
+            <div className="flex items-center justify-between gap-4 pb-4 border-b border-sky-100">
+              <div>
+                <h2 id="upload-modal-title" className="text-lg font-semibold text-ink-navy">
+                  Add faculty cabin
+                </h2>
+                <p className="text-xs text-text-secondary mt-0.5">
+                  Saved directly to Neon Postgres
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setUploadOpen(false)}
+                aria-label="Close modal"
+                className="w-9 h-9 rounded-full bg-sky-50 text-text-secondary hover:bg-sky-100 hover:text-ink-navy flex items-center justify-center"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleUploadSubmit} className="mt-4 flex flex-col gap-3.5">
+              {uploadError && (
+                <div className="rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-xs text-red-700">
+                  {uploadError}
+                </div>
+              )}
+
+              <div className="grid sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-ink-navy mb-1">Full name *</label>
+                  <input
+                    required
+                    type="text"
+                    value={uploadForm.name}
+                    onChange={(e) => setUploadForm((f) => ({ ...f, name: e.target.value }))}
+                    placeholder="Dr. Karthik Raja"
+                    className="w-full rounded-xl border border-sky-200 px-3 py-2 text-sm text-ink-navy focus:border-primary focus:ring-1 focus:ring-primary"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-ink-navy mb-1">Designation</label>
+                  <input
+                    type="text"
+                    value={uploadForm.designation}
+                    onChange={(e) => setUploadForm((f) => ({ ...f, designation: e.target.value }))}
+                    placeholder="Assistant Professor"
+                    className="w-full rounded-xl border border-sky-200 px-3 py-2 text-sm text-ink-navy focus:border-primary focus:ring-1 focus:ring-primary"
+                  />
+                </div>
+              </div>
+
+              <div className="grid sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-ink-navy mb-1">Department *</label>
+                  <select
+                    value={uploadForm.department}
+                    onChange={(e) => setUploadForm((f) => ({ ...f, department: e.target.value }))}
+                    className="w-full rounded-xl border border-sky-200 px-3 py-2 text-sm text-ink-navy focus:border-primary focus:ring-1 focus:ring-primary"
+                  >
+                    {DEPARTMENTS.map((d) => (
+                      <option key={d} value={d}>{d}</option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-ink-navy mb-1">Building *</label>
+                  <select
+                    value={uploadForm.building}
+                    onChange={(e) => setUploadForm((f) => ({ ...f, building: e.target.value }))}
+                    className="w-full rounded-xl border border-sky-200 px-3 py-2 text-sm text-ink-navy focus:border-primary focus:ring-1 focus:ring-primary"
+                  >
+                    {BUILDINGS.map((b) => (
+                      <option key={b.name} value={b.name}>{b.name}</option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-ink-navy mb-1">Floor *</label>
+                  <input
+                    required
+                    type="text"
+                    value={uploadForm.floor}
+                    onChange={(e) => setUploadForm((f) => ({ ...f, floor: e.target.value }))}
+                    placeholder="6th Floor"
+                    className="w-full rounded-xl border border-sky-200 px-3 py-2 text-sm text-ink-navy focus:border-primary focus:ring-1 focus:ring-primary"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-ink-navy mb-1">Cabin *</label>
+                  <input
+                    required
+                    type="text"
+                    value={uploadForm.cabin}
+                    onChange={(e) => setUploadForm((f) => ({ ...f, cabin: e.target.value }))}
+                    placeholder="Cabin 610"
+                    className="w-full rounded-xl border border-sky-200 px-3 py-2 text-sm text-ink-navy focus:border-primary focus:ring-1 focus:ring-primary"
+                  />
+                </div>
+              </div>
+
+              <div className="grid sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-ink-navy mb-1">Email</label>
+                  <input
+                    type="email"
+                    value={uploadForm.email}
+                    onChange={(e) => setUploadForm((f) => ({ ...f, email: e.target.value }))}
+                    placeholder="name@srmist.edu.in"
+                    className="w-full rounded-xl border border-sky-200 px-3 py-2 text-sm text-ink-navy focus:border-primary focus:ring-1 focus:ring-primary"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-ink-navy mb-1">Phone</label>
+                  <input
+                    type="text"
+                    value={uploadForm.phone}
+                    onChange={(e) => setUploadForm((f) => ({ ...f, phone: e.target.value }))}
+                    placeholder="+914427417000"
+                    className="w-full rounded-xl border border-sky-200 px-3 py-2 text-sm text-ink-navy focus:border-primary focus:ring-1 focus:ring-primary"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-ink-navy mb-1">Research tags (comma-separated)</label>
+                <input
+                  type="text"
+                  value={uploadForm.tags}
+                  onChange={(e) => setUploadForm((f) => ({ ...f, tags: e.target.value }))}
+                  placeholder="AI, Embedded Systems, IoT"
+                  className="w-full rounded-xl border border-sky-200 px-3 py-2 text-sm text-ink-navy focus:border-primary focus:ring-1 focus:ring-primary"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-ink-navy mb-1">About</label>
+                <textarea
+                  rows={2}
+                  value={uploadForm.about}
+                  onChange={(e) => setUploadForm((f) => ({ ...f, about: e.target.value }))}
+                  placeholder="Office hours, courses, or lab coordinator details..."
+                  className="w-full rounded-xl border border-sky-200 px-3 py-2 text-sm text-ink-navy focus:border-primary focus:ring-1 focus:ring-primary"
+                />
+              </div>
+
+              <div className="pt-2 flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setUploadOpen(false)}
+                  className="min-h-[40px] px-4 rounded-xl bg-sky-50 text-text-secondary text-sm font-medium hover:bg-sky-100"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={submitting}
+                  className="min-h-[40px] px-5 rounded-xl bg-primary text-white text-sm font-semibold hover:bg-primary/90 disabled:opacity-60"
+                >
+                  {submitting ? 'Saving...' : 'Save to Neon'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

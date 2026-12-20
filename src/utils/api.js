@@ -22,6 +22,19 @@ export async function fetchFacultyList(filters = {}) {
   return FACULTY_LIST;
 }
 
+export async function createFaculty(payload) {
+  const res = await fetch('/api/faculty', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || `HTTP ${res.status}`);
+  }
+  return data.faculty;
+}
+
 export async function fetchFacultyDetail(id) {
   try {
     const res = await fetch(`/api/faculty/${encodeURIComponent(id)}`);

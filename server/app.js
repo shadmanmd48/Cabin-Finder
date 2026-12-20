@@ -1,20 +1,48 @@
 import express from 'express';
-import { BUILDINGS, DEPARTMENTS, FACULTY_LIST } from '../src/data/facultyData.js';
+import { BUILDINGS, DEPARTMENTS } from '../src/data/facultyData.js';
+import { ensureDbReady, getPool, mapFacultyRow } from './db.js';
 
 const app = express();
 
-app.use(express.json({ limit: '100kb' }));
+app.use(express.json({ limit: '250kb' }));
 
-// In-memory store for cabin verification reports during runtime
-const cabinReports = new Map();
+const AVATAR_GRADIENTS = [
+  'from-sky-400 to-blue-600',
+  'from-blue-500 to-indigo-700',
+  'from-cyan-500 to-blue-600',
+  'from-sky-500 to-blue-700',
+  'from-indigo-500 to-sky-500',
+];
 
-function filterFaculty({ q = '', dept = '', building = '', available = '' }) {
+function slugifyName(name) {
+  return name
+    .toLowerCase()
+    .replace(/^dr\.?\s+/i, '')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '') || `faculty-${Date.now()}`;
+}
+
+function buildInitials(name) {
+  const cleaned = name.replace(/^dr\.?\s+/i, '').trim();
+  const parts = cleaned.split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return 'FA';
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
+}
+
+function buildShortName(name) {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length <= 2) return name.trim();
+  return `${parts[0]} ${parts[1]} ${parts[parts.length - 1][0]}.`;
+}
+
+function filterFacultyList(list, { q = '', dept = '', building = '', available = '' }) {
   const query = String(q).trim().toLowerCase();
   const normalizedDept = String(dept).trim().toUpperCase();
   const normalizedBuilding = String(building).trim();
   const onlyAvailable = String(available).toLowerCase() === 'true';
 
-  return FACULTY_LIST.filter((faculty) => {
+  return list.filter((faculty) => {
     const matchesDept =
       !normalizedDept || normalizedDept === 'ALL' || faculty.department === normalizedDept;
     const matchesBuilding =
@@ -35,83 +63,297 @@ function filterFaculty({ q = '', dept = '', building = '', available = '' }) {
   });
 }
 
-app.get('/api/health', (_req, res) => {
-  res.json({
-    status: 'ok',
-    service: 'srm-faculty-finder-api',
-    facultyCount: FACULTY_LIST.length,
-    timestamp: new Date().toISOString(),
-  });
-});
-
-app.get('/api/faculty', (req, res) => {
-  const { q, dept, building, available } = req.query;
-  const faculty = filterFaculty({ q, dept, building, available });
-
-  res.json({
-    faculty,
-    total: faculty.length,
-    departments: DEPARTMENTS,
-    buildings: BUILDINGS,
-  });
-});
-
-app.get('/api/faculty/:id', (req, res) => {
-  const faculty = FACULTY_LIST.find((f) => f.id === req.params.id);
-  if (!faculty) {
-    return res.status(404).json({ error: 'Faculty member not found' });
+app.get('/api/health', async (_req, res) => {
+  try {
+    await ensureDbReady();
+    const pool = getPool();
+    const { rows } = await pool.query('SELECT COUNT(*)::int AS count FROM faculty');
+    res.json({
+      status: 'ok',
+      service: 'srm-faculty-finder-api',
+      database: 'neon-postgres',
+      facultyCount: rows[0].count,
+      branch: process.env.NEON_BRANCH || 'production',
+      timestamp: new Date().toISOString(),
+    });
+  } catch (err) {
+    res.status(500).json({ status: 'error', error: err.message });
   }
-
-  const related = FACULTY_LIST.filter((f) => f.id !== faculty.id).slice(0, 4);
-  const reports = cabinReports.get(faculty.id) || [];
-
-  return res.json({
-    faculty,
-    related,
-    reports,
-  });
 });
 
-app.get('/api/buildings', (_req, res) => {
-  const buildings = BUILDINGS.map((b) => ({
-    ...b,
-    facultyCount: FACULTY_LIST.filter((f) => f.building === b.name).length,
-  }));
-  res.json({ buildings });
-});
-
-app.get('/api/departments', (_req, res) => {
-  const departments = DEPARTMENTS.map((name) => ({
-    name,
-    facultyCount: FACULTY_LIST.filter((f) => f.department === name).length,
-  }));
-  res.json({ departments });
-});
-
-app.post('/api/faculty/:id/report', (req, res) => {
-  const faculty = FACULTY_LIST.find((f) => f.id === req.params.id);
-  if (!faculty) {
-    return res.status(404).json({ error: 'Faculty member not found' });
-  }
-
-  const type = req.body?.type === 'moved' ? 'moved' : 'verified';
-  const note = typeof req.body?.note === 'string' ? req.body.note.trim().slice(0, 240) : '';
-
-  const entry = {
-    type,
-    note,
-    reportedAt: new Date().toISOString(),
+app.get('/api/neon/status', async (_req, res) => {
+  const status = {
+    branch: process.env.NEON_BRANCH || null,
+    branchId: process.env.NEON_BRANCH_ID || null,
+    postgres: { configured: Boolean(process.env.DATABASE_URL), ok: false },
+    auth: {
+      configured: Boolean(process.env.NEON_AUTH_BASE_URL && process.env.NEON_AUTH_JWKS_URL),
+      ok: false,
+    },
+    functions: {
+      configured: Boolean(process.env.NEON_BRANCH_ID && process.env.NEON_FUNCTION_HOST_SUFFIX),
+      ok: false,
+      url: null,
+    },
+    realtime: {
+      configured: Boolean(process.env.NEON_REALTIME_URL && process.env.NEON_REALTIME_SECRET),
+      ok: Boolean(process.env.NEON_REALTIME_URL && process.env.NEON_REALTIME_SECRET),
+    },
   };
 
-  const existing = cabinReports.get(faculty.id) || [];
-  existing.unshift(entry);
-  cabinReports.set(faculty.id, existing.slice(0, 10));
+  try {
+    await ensureDbReady();
+    const { rows } = await getPool().query('SELECT now() AS now, COUNT(*)::int AS faculty_count FROM faculty');
+    status.postgres.ok = true;
+    status.postgres.facultyCount = rows[0].faculty_count;
+  } catch (err) {
+    status.postgres.error = err.message;
+  }
 
-  return res.status(201).json({
-    ok: true,
-    id: faculty.id,
-    report: entry,
-  });
+  if (status.auth.configured) {
+    try {
+      const authRes = await fetch(process.env.NEON_AUTH_JWKS_URL);
+      status.auth.ok = authRes.ok;
+      status.auth.httpStatus = authRes.status;
+    } catch (err) {
+      status.auth.error = err.message;
+    }
+  }
+
+  if (status.functions.configured) {
+    const hostSuffix = process.env.NEON_FUNCTION_HOST_SUFFIX.replace(/^\.+/, '');
+    const fnUrl = `https://${process.env.NEON_BRANCH_ID}-hello.${hostSuffix}/`;
+    status.functions.url = fnUrl;
+    try {
+      const fnRes = await fetch(fnUrl);
+      status.functions.ok = fnRes.ok;
+      status.functions.response = await fnRes.text();
+    } catch (err) {
+      status.functions.error = err.message;
+    }
+  }
+
+  res.json(status);
+});
+
+app.get('/api/faculty', async (req, res) => {
+  try {
+    await ensureDbReady();
+    const { rows } = await getPool().query('SELECT * FROM faculty ORDER BY created_at ASC, name ASC');
+    const allFaculty = rows.map(mapFacultyRow);
+    const { q, dept, building, available } = req.query;
+    const faculty = filterFacultyList(allFaculty, { q, dept, building, available });
+
+    res.json({
+      faculty,
+      total: faculty.length,
+      departments: DEPARTMENTS,
+      buildings: BUILDINGS,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/faculty', async (req, res) => {
+  try {
+    await ensureDbReady();
+    const body = req.body || {};
+
+    const name = String(body.name || '').trim();
+    const designation = String(body.designation || 'Assistant Professor').trim();
+    const department = String(body.department || '').trim().toUpperCase();
+    const building = String(body.building || '').trim();
+    const floor = String(body.floor || '').trim();
+    const rawCabin = String(body.cabin || '').trim();
+
+    if (!name || !department || !building || !floor || !rawCabin) {
+      return res.status(400).json({
+        error: 'name, department, building, floor, and cabin are required',
+      });
+    }
+
+    const cabin = /^cabin\s+/i.test(rawCabin) ? rawCabin : `Cabin ${rawCabin}`;
+    const cabinShort = rawCabin.replace(/^cabin\s+/i, '').trim();
+    const baseId = slugifyName(name);
+
+    const pool = getPool();
+    const existing = await pool.query('SELECT id FROM faculty WHERE id = $1', [baseId]);
+    const id = existing.rows.length > 0 ? `${baseId}-${Date.now().toString(36).slice(-4)}` : baseId;
+
+    const initials = buildInitials(name);
+    const shortName = buildShortName(name);
+    const avatarGradient = AVATAR_GRADIENTS[name.length % AVATAR_GRADIENTS.length];
+    const departmentFull = String(body.departmentFull || `Department of ${department} · ${department}`).trim();
+    const availability = String(body.availability || 'Available now · Mon to Fri, 10:00 AM to 4:00 PM').trim();
+    const phone = String(body.phone || '').trim();
+    const email = String(body.email || '').trim();
+    const about = String(body.about || `${designation} in ${department} at ${building}, ${floor}.`).trim();
+
+    const tags = Array.isArray(body.tags)
+      ? body.tags.map((t) => String(t).trim()).filter(Boolean)
+      : String(body.tags || '')
+          .split(',')
+          .map((t) => t.trim())
+          .filter(Boolean);
+
+    const directions = Array.isArray(body.directions)
+      ? body.directions.map((d) => String(d).trim()).filter(Boolean)
+      : String(body.directions || '')
+          .split('\n')
+          .map((d) => d.trim())
+          .filter(Boolean);
+
+    const finalDirections =
+      directions.length > 0
+        ? directions
+        : [
+            `Enter ${building} main entrance.`,
+            `Take the lift or stairs to ${floor}.`,
+            `Proceed along the ${department} wing to ${cabin}.`,
+          ];
+
+    const todayLabel = new Date().toLocaleDateString('en-US', {
+      month: 'short',
+      year: 'numeric',
+    });
+
+    const { rows } = await pool.query(
+      `INSERT INTO faculty (
+        id, name, short_name, initials, avatar_gradient, designation,
+        department, department_full, building, floor, cabin, cabin_short,
+        availability, is_available, verified, phone, email, photo, about,
+        tags, directions, publications, total_publications
+      ) VALUES (
+        $1, $2, $3, $4, $5, $6,
+        $7, $8, $9, $10, $11, $12,
+        $13, $14, $15, $16, $17, $18, $19,
+        $20::jsonb, $21::jsonb, $22::jsonb, $23
+      ) RETURNING *`,
+      [
+        id,
+        name,
+        shortName,
+        initials,
+        avatarGradient,
+        designation,
+        department,
+        departmentFull,
+        building,
+        floor,
+        cabin,
+        cabinShort,
+        availability,
+        body.isAvailable !== false,
+        `Last verified: ${todayLabel}`,
+        phone,
+        email,
+        '',
+        about,
+        JSON.stringify(tags),
+        JSON.stringify(finalDirections),
+        JSON.stringify([]),
+        0,
+      ]
+    );
+
+    return res.status(201).json({
+      ok: true,
+      faculty: mapFacultyRow(rows[0]),
+    });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/faculty/:id', async (req, res) => {
+  try {
+    await ensureDbReady();
+    const pool = getPool();
+    const { rows } = await pool.query('SELECT * FROM faculty WHERE id = $1', [req.params.id]);
+    if (rows.length === 0) {
+      return res.status(404).json({ error: 'Faculty member not found' });
+    }
+
+    const faculty = mapFacultyRow(rows[0]);
+    const relatedRes = await pool.query(
+      'SELECT * FROM faculty WHERE id <> $1 ORDER BY created_at ASC LIMIT 4',
+      [faculty.id]
+    );
+    const reportsRes = await pool.query(
+      'SELECT type, note, reported_at AS "reportedAt" FROM cabin_reports WHERE faculty_id = $1 ORDER BY reported_at DESC LIMIT 10',
+      [faculty.id]
+    );
+
+    return res.json({
+      faculty,
+      related: relatedRes.rows.map(mapFacultyRow),
+      reports: reportsRes.rows,
+    });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/buildings', async (_req, res) => {
+  try {
+    await ensureDbReady();
+    const { rows } = await getPool().query(
+      'SELECT building, COUNT(*)::int AS count FROM faculty GROUP BY building'
+    );
+    const countMap = Object.fromEntries(rows.map((r) => [r.building, r.count]));
+    const buildings = BUILDINGS.map((b) => ({
+      ...b,
+      facultyCount: countMap[b.name] || 0,
+    }));
+    res.json({ buildings });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/departments', async (_req, res) => {
+  try {
+    await ensureDbReady();
+    const { rows } = await getPool().query(
+      'SELECT department, COUNT(*)::int AS count FROM faculty GROUP BY department'
+    );
+    const countMap = Object.fromEntries(rows.map((r) => [r.department, r.count]));
+    const departments = DEPARTMENTS.map((name) => ({
+      name,
+      facultyCount: countMap[name] || 0,
+    }));
+    res.json({ departments });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/faculty/:id/report', async (req, res) => {
+  try {
+    await ensureDbReady();
+    const pool = getPool();
+    const existing = await pool.query('SELECT id FROM faculty WHERE id = $1', [req.params.id]);
+    if (existing.rows.length === 0) {
+      return res.status(404).json({ error: 'Faculty member not found' });
+    }
+
+    const type = req.body?.type === 'moved' ? 'moved' : 'verified';
+    const note = typeof req.body?.note === 'string' ? req.body.note.trim().slice(0, 240) : '';
+
+    const { rows } = await pool.query(
+      'INSERT INTO cabin_reports (faculty_id, type, note) VALUES ($1, $2, $3) RETURNING type, note, reported_at AS "reportedAt"',
+      [req.params.id, type, note]
+    );
+
+    return res.status(201).json({
+      ok: true,
+      id: req.params.id,
+      report: rows[0],
+    });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
 });
 
 app.use('/api', (_req, res) => {
