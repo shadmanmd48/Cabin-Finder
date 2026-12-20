@@ -50,6 +50,8 @@ export function mapFacultyRow(row) {
     directions: Array.isArray(row.directions) ? row.directions : [],
     publications: Array.isArray(row.publications) ? row.publications : [],
     totalPublications: row.total_publications ?? 0,
+    status: row.status || 'approved',
+    createdAt: row.created_at || null,
   };
 }
 
@@ -79,8 +81,14 @@ export async function runMigrations(targetPool) {
       directions JSONB NOT NULL DEFAULT '[]'::jsonb,
       publications JSONB NOT NULL DEFAULT '[]'::jsonb,
       total_publications INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'approved',
       created_at TIMESTAMPTZ NOT NULL DEFAULT now()
     );
+  `);
+
+  await targetPool.query(`
+    ALTER TABLE faculty
+    ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'approved';
   `);
 
   await targetPool.query(`

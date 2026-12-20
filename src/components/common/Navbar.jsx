@@ -137,6 +137,10 @@ export default function Navbar({
               Buildings
             </Link>
           )}
+
+          <Link to="/admin" className={linkClass(location.pathname === '/admin')}>
+            Admin
+          </Link>
         </nav>
 
         {/* Mobile Menu Button */}
@@ -248,6 +252,14 @@ export default function Navbar({
               Buildings
             </Link>
           )}
+
+          <Link
+            to="/admin"
+            onClick={closeMenu}
+            className={`${linkClass(location.pathname === '/admin')} w-full justify-start`}
+          >
+            Admin
+          </Link>
         </nav>
       )}
     </header>

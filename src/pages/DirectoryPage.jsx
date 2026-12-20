@@ -44,6 +44,7 @@ export default function DirectoryPage() {
   const [uploadOpen, setUploadOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [uploadError, setUploadError] = useState('');
+  const [submitNotice, setSubmitNotice] = useState('');
   const [uploadForm, setUploadForm] = useState({
     name: '',
     designation: 'Assistant Professor',
@@ -146,10 +147,12 @@ export default function DirectoryPage() {
     setUploadError('');
     setSubmitting(true);
     try {
-      const created = await createFaculty(uploadForm);
-      if (created) {
-        setFacultyList((prev) => [...prev, created]);
+      const result = await createFaculty(uploadForm);
+      if (result) {
         setUploadOpen(false);
+        setSubmitNotice(
+          `${result.faculty?.name || 'Faculty cabin'} submitted for admin review. It will appear in the directory once approved.`
+        );
         setUploadForm({
           name: '',
           designation: 'Assistant Professor',
@@ -165,7 +168,7 @@ export default function DirectoryPage() {
         });
       }
     } catch (err) {
-      setUploadError(err.message || 'Could not save faculty profile');
+      setUploadError(err.message || 'Could not submit faculty profile');
     } finally {
       setSubmitting(false);
     }
@@ -210,6 +213,18 @@ export default function DirectoryPage() {
                 <span>Add faculty cabin</span>
               </button>
             </div>
+            {submitNotice && (
+              <div className="mt-2 rounded-xl bg-emerald-50 border border-emerald-200 px-4 py-2.5 text-xs text-emerald-800 flex items-center justify-between gap-3">
+                <span>{submitNotice}</span>
+                <button
+                  type="button"
+                  onClick={() => setSubmitNotice('')}
+                  className="text-emerald-700 hover:text-emerald-900 font-semibold shrink-0"
+                >
+                  Dismiss
+                </button>
+              </div>
+            )}
           </div>
 
           {/* Primary Search Pill (Highlight Feature) */}
@@ -509,7 +524,7 @@ export default function DirectoryPage() {
                   Add faculty cabin
                 </h2>
                 <p className="text-xs text-text-secondary mt-0.5">
-                  Saved directly to Neon Postgres
+                  Submissions are reviewed by an admin before appearing in the directory
                 </p>
               </div>
               <button
@@ -663,7 +678,7 @@ export default function DirectoryPage() {
                   disabled={submitting}
                   className="min-h-[40px] px-5 rounded-xl bg-primary text-white text-sm font-semibold hover:bg-primary/90 disabled:opacity-60"
                 >
-                  {submitting ? 'Saving...' : 'Save to Neon'}
+                  {submitting ? 'Submitting...' : 'Submit for review'}
                 </button>
               </div>
             </form>

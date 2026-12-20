@@ -1,5 +1,27 @@
 import { FACULTY_LIST, getFacultyById } from '../data/facultyData';
 
+const ADMIN_TOKEN_KEY = 'srm_faculty_admin_token';
+
+export function getAdminToken() {
+  try {
+    return window.localStorage.getItem(ADMIN_TOKEN_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+export function setAdminToken(token) {
+  try {
+    if (token) {
+      window.localStorage.setItem(ADMIN_TOKEN_KEY, token);
+    } else {
+      window.localStorage.removeItem(ADMIN_TOKEN_KEY);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 export async function fetchFacultyList(filters = {}) {
   const params = new URLSearchParams();
   if (filters.q) params.set('q', filters.q);
@@ -32,7 +54,7 @@ export async function createFaculty(payload) {
   if (!res.ok) {
     throw new Error(data.error || `HTTP ${res.status}`);
   }
-  return data.faculty;
+  return data;
 }
 
 export async function fetchFacultyDetail(id) {
@@ -62,4 +84,69 @@ export async function reportCabinStatus(id, type = 'verified', note = '') {
   });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.json();
+}
+
+export async function adminLogin(email, password) {
+  const res = await fetch('/api/admin/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email, password }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || 'Invalid credentials');
+  }
+  setAdminToken(data.token);
+  return data;
+}
+
+export async function fetchAdminMe() {
+  const token = getAdminToken();
+  if (!token) return null;
+  const res = await fetch('/api/admin/me', {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!res.ok) {
+    setAdminToken('');
+    return null;
+  }
+  return res.json();
+}
+
+export async function fetchPendingSubmissions() {
+  const token = getAdminToken();
+  const res = await fetch('/api/admin/submissions', {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || `HTTP ${res.status}`);
+  }
+  return data.submissions || [];
+}
+
+export async function approveSubmission(id) {
+  const token = getAdminToken();
+  const res = await fetch(`/api/admin/submissions/${encodeURIComponent(id)}/approve`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || `HTTP ${res.status}`);
+  }
+  return data.faculty;
+}
+
+export async function rejectSubmission(id) {
+  const token = getAdminToken();
+  const res = await fetch(`/api/admin/submissions/${encodeURIComponent(id)}/reject`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || `HTTP ${res.status}`);
+  }
+  return data;
 }
