@@ -101,6 +101,14 @@ export async function runMigrations(targetPool) {
     );
   `);
 
+  await targetPool.query(`
+    CREATE TABLE IF NOT EXISTS rate_limits (
+      key TEXT PRIMARY KEY,
+      count INTEGER NOT NULL,
+      reset_at TIMESTAMPTZ NOT NULL
+    );
+  `);
+
   const { rows } = await targetPool.query('SELECT COUNT(*)::int AS count FROM faculty');
   if (rows[0].count === 0) {
     for (const f of FACULTY_LIST) {
@@ -154,4 +162,30 @@ export async function ensureDbReady() {
     });
   }
   return initPromise;
+}
+
+export async function consumeRateLimit(key, windowMs) {
+  await ensureDbReady();
+  const pool = getPool();
+  const { rows } = await pool.query(
+    `INSERT INTO rate_limits (key, count, reset_at)
+     VALUES ($1, 1, now() + ($2 * interval '1 millisecond'))
+     ON CONFLICT (key) DO UPDATE SET
+       count = CASE
+         WHEN rate_limits.reset_at <= now() THEN 1
+         ELSE rate_limits.count + 1
+       END,
+       reset_at = CASE
+         WHEN rate_limits.reset_at <= now() THEN now() + ($2 * interval '1 millisecond')
+         ELSE rate_limits.reset_at
+       END
+     RETURNING count`,
+    [key, windowMs]
+  );
+
+  if (Math.random() < 0.02) {
+    pool.query('DELETE FROM rate_limits WHERE reset_at <= now()').catch(() => {});
+  }
+
+  return rows[0]?.count ?? 1;
 }

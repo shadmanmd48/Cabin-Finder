@@ -1,11 +1,14 @@
 import crypto from 'node:crypto';
+import { promisify } from 'node:util';
 import express from 'express';
 import { BUILDINGS, DEPARTMENTS } from '../src/data/facultyData.js';
-import { ensureDbReady, getPool, mapFacultyRow } from './db.js';
+import { consumeRateLimit, ensureDbReady, getPool, mapFacultyRow } from './db.js';
 
+const scryptAsync = promisify(crypto.scrypt);
 const app = express();
 
 app.disable('x-powered-by');
+app.set('trust proxy', 1);
 app.use(express.json({ limit: '250kb' }));
 
 app.use((req, res, next) => {
@@ -19,89 +22,173 @@ app.use((req, res, next) => {
 });
 
 const EPHEMERAL_FALLBACK_SECRET = crypto.randomBytes(32).toString('hex');
-
-const ADMIN_HASHES = {
-  'saisiddharthvooka@gmail.com':
-    'a47f39a50ac8bca347126f6d4f00a499:d29f7498c27a880ef8c3790cfd5c3230016745c7e62115c1114ac341b9cca139b9fc3f8a8c7afc7592720f2f9c75f100cc605785b781bab5ab5e47b8bd521de2',
-  'shadmanmd48@gmail.com':
-    'aa9b8da8e96a301d8b621acf6b23d4a3:6d194d1eab5cea7d6a83113167cf0b42d2548002f1a486eefb6731c212e72752c49a03b59119d3ccc2b4a55d3d73d0e0114e670fa0756edce4f44c907a101a2e',
-};
-
+const MAX_PASSWORD_LENGTH = 128;
+const MAX_MEMORY_RATE_BUCKETS = 2000;
 const rateLimitStore = new Map();
 
-function createRateLimiter(bucket, maxRequests, windowMs) {
-  return (req, res, next) => {
-    const ip =
-      String(req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'unknown')
-        .split(',')[0]
-        .trim();
-    const key = `${bucket}:${ip}`;
-    const now = Date.now();
-    const entry = rateLimitStore.get(key);
+function isProductionEnv() {
+  return process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL);
+}
 
-    if (!entry || now > entry.resetAt) {
-      rateLimitStore.set(key, { count: 1, resetAt: now + windowMs });
-      return next();
+function getClientIp(req) {
+  if (process.env.VERCEL) {
+    const vercelForwarded = String(req.headers['x-vercel-forwarded-for'] || '').trim();
+    if (vercelForwarded) {
+      const parts = vercelForwarded.split(',').map((p) => p.trim()).filter(Boolean);
+      if (parts.length > 0) return parts[parts.length - 1];
     }
 
-    if (entry.count >= maxRequests) {
+    const realIp = String(req.headers['x-real-ip'] || '').trim();
+    if (realIp) return realIp;
+  }
+
+  return String(req.socket?.remoteAddress || req.ip || 'unknown').trim();
+}
+
+function consumeMemoryRateLimit(key, windowMs) {
+  const now = Date.now();
+  if (rateLimitStore.size >= MAX_MEMORY_RATE_BUCKETS) {
+    for (const [entryKey, entry] of rateLimitStore.entries()) {
+      if (now > entry.resetAt) rateLimitStore.delete(entryKey);
+    }
+    if (rateLimitStore.size >= MAX_MEMORY_RATE_BUCKETS) {
+      const oldestKey = rateLimitStore.keys().next().value;
+      if (oldestKey) rateLimitStore.delete(oldestKey);
+    }
+  }
+
+  const entry = rateLimitStore.get(key);
+  if (!entry || now > entry.resetAt) {
+    rateLimitStore.set(key, { count: 1, resetAt: now + windowMs });
+    return 1;
+  }
+
+  entry.count += 1;
+  return entry.count;
+}
+
+async function isRateLimited(key, maxRequests, windowMs) {
+  let count;
+  if (process.env.DATABASE_URL) {
+    try {
+      count = await consumeRateLimit(key, windowMs);
+    } catch {
+      count = consumeMemoryRateLimit(key, windowMs);
+    }
+  } else {
+    count = consumeMemoryRateLimit(key, windowMs);
+  }
+  return count > maxRequests;
+}
+
+function createRateLimiter(bucket, maxRequests, windowMs) {
+  return async (req, res, next) => {
+    const ip = getClientIp(req);
+    const key = `${bucket}:${ip}`;
+    if (await isRateLimited(key, maxRequests, windowMs)) {
       return res.status(429).json({ error: 'Too many requests. Please try again later.' });
     }
-
-    entry.count += 1;
     return next();
   };
 }
 
 const loginLimiter = createRateLimiter('login', 10, 15 * 60 * 1000);
 const submitLimiter = createRateLimiter('submit', 10, 15 * 60 * 1000);
+const reportLimiter = createRateLimiter('report', 15, 15 * 60 * 1000);
 
-function verifyPasswordHash(password, storedHash) {
+async function verifyPasswordHash(password, storedHash) {
+  if (typeof password !== 'string' || password.length === 0 || password.length > MAX_PASSWORD_LENGTH) {
+    return false;
+  }
   const [salt, keyHex] = String(storedHash).split(':');
-  if (!salt || !keyHex) return false;
-  const derived = crypto.scryptSync(password, salt, 64);
-  const expected = Buffer.from(keyHex, 'hex');
-  return derived.length === expected.length && crypto.timingSafeEqual(derived, expected);
+  if (!salt || !keyHex || keyHex.length % 2 !== 0 || !/^[0-9a-f]+$/i.test(keyHex)) {
+    return false;
+  }
+  try {
+    const derived = await scryptAsync(password, salt, 64);
+    const expected = Buffer.from(keyHex, 'hex');
+    return derived.length === expected.length && crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+}
+
+function verifyPlainSecretTimingSafe(input, expected) {
+  if (typeof input !== 'string' || input.length === 0 || input.length > MAX_PASSWORD_LENGTH) {
+    return false;
+  }
+  const a = crypto.createHash('sha256').update(input).digest();
+  const b = crypto.createHash('sha256').update(String(expected)).digest();
+  return crypto.timingSafeEqual(a, b);
 }
 
 function getAdminMap() {
-  const map = new Map(Object.entries(ADMIN_HASHES).map(([e, h]) => [e, { kind: 'hash', value: h }]));
-  if (process.env.ADMIN_EMAIL && process.env.ADMIN_PASSWORD) {
-    map.set(process.env.ADMIN_EMAIL.trim().toLowerCase(), {
-      kind: 'plain',
-      value: process.env.ADMIN_PASSWORD,
-    });
+  const map = new Map();
+
+  if (process.env.ADMIN_ACCOUNTS_JSON) {
+    try {
+      const parsed = JSON.parse(process.env.ADMIN_ACCOUNTS_JSON);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        for (const [rawEmail, hash] of Object.entries(parsed)) {
+          const normalized = String(rawEmail || '').trim().toLowerCase();
+          if (normalized && typeof hash === 'string' && hash.includes(':')) {
+            map.set(normalized, { kind: 'hash', value: hash });
+          }
+        }
+      }
+    } catch {
+      // Ignore malformed ADMIN_ACCOUNTS_JSON rather than crashing public routes
+    }
   }
+
+  if (process.env.ADMIN_EMAIL) {
+    const normalizedEmail = process.env.ADMIN_EMAIL.trim().toLowerCase();
+    if (normalizedEmail) {
+      if (process.env.ADMIN_PASSWORD_HASH) {
+        map.set(normalizedEmail, {
+          kind: 'hash',
+          value: process.env.ADMIN_PASSWORD_HASH.trim(),
+        });
+      } else if (process.env.ADMIN_PASSWORD) {
+        map.set(normalizedEmail, {
+          kind: 'plain',
+          value: process.env.ADMIN_PASSWORD,
+        });
+      }
+    }
+  }
+
   return map;
 }
 
 function getTokenSecret() {
-  return (
-    process.env.ADMIN_TOKEN_SECRET ||
-    process.env.NEON_REALTIME_SECRET ||
-    process.env.DATABASE_URL ||
-    EPHEMERAL_FALLBACK_SECRET
-  );
+  const configured = String(process.env.ADMIN_TOKEN_SECRET || '').trim();
+  if (configured) return configured;
+  if (isProductionEnv()) return null;
+  return EPHEMERAL_FALLBACK_SECRET;
 }
 
 function signAdminToken(email) {
+  const secret = getTokenSecret();
+  if (!secret) return null;
   const payload = Buffer.from(
     JSON.stringify({
       email,
       exp: Date.now() + 1000 * 60 * 60 * 24 * 7,
     })
   ).toString('base64url');
-  const sig = crypto.createHmac('sha256', getTokenSecret()).update(payload).digest('base64url');
+  const sig = crypto.createHmac('sha256', secret).update(payload).digest('base64url');
   return `${payload}.${sig}`;
 }
 
 function verifyAdminToken(token) {
-  if (!token || typeof token !== 'string') return null;
+  const secret = getTokenSecret();
+  if (!secret || !token || typeof token !== 'string') return null;
   const parts = token.split('.');
   if (parts.length !== 2) return null;
   const [payload, sig] = parts;
   const expectedSig = crypto
-    .createHmac('sha256', getTokenSecret())
+    .createHmac('sha256', secret)
     .update(payload)
     .digest('base64url');
   const sigBuf = Buffer.from(sig);
@@ -119,10 +206,13 @@ function verifyAdminToken(token) {
 }
 
 function requireAdmin(req, res, next) {
+  const admins = getAdminMap();
+  if (admins.size === 0 || !getTokenSecret()) {
+    return res.status(503).json({ error: 'Admin authentication is not configured on the server' });
+  }
   const auth = req.headers.authorization || '';
   const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
   const session = verifyAdminToken(token);
-  const admins = getAdminMap();
   if (!session || !admins.has(session.email.toLowerCase())) {
     return res.status(401).json({ error: 'Admin authentication required' });
   }
@@ -472,7 +562,7 @@ app.get('/api/departments', async (_req, res) => {
   }
 });
 
-app.post('/api/faculty/:id/report', async (req, res) => {
+app.post('/api/faculty/:id/report', reportLimiter, async (req, res) => {
   try {
     await ensureDbReady();
     const pool = getPool();
@@ -503,20 +593,33 @@ app.post('/api/faculty/:id/report', async (req, res) => {
 });
 
 // Admin authentication and review endpoints
-app.post('/api/admin/login', loginLimiter, (req, res) => {
-  const email = String(req.body?.email || '').trim().toLowerCase();
-  const password = String(req.body?.password || '');
+app.post('/api/admin/login', loginLimiter, async (req, res) => {
   const admins = getAdminMap();
-  const record = admins.get(email);
+  if (admins.size === 0 || !getTokenSecret()) {
+    return res.status(503).json({
+      error: 'Admin authentication is not configured on the server',
+    });
+  }
 
+  const email = String(req.body?.email || '').trim().toLowerCase();
+  const password = req.body?.password;
+
+  if (!email || typeof password !== 'string' || password.length === 0 || password.length > MAX_PASSWORD_LENGTH) {
+    return res.status(401).json({ error: 'Invalid admin email or password' });
+  }
+
+  const accountKey = `login-acct:${crypto.createHash('sha256').update(email).digest('hex').slice(0, 24)}`;
+  if (await isRateLimited(accountKey, 10, 15 * 60 * 1000)) {
+    return res.status(429).json({ error: 'Too many login attempts for this account. Please try again later.' });
+  }
+
+  const record = admins.get(email);
   let valid = false;
   if (record) {
     if (record.kind === 'hash') {
-      valid = verifyPasswordHash(password, record.value);
+      valid = await verifyPasswordHash(password, record.value);
     } else {
-      const a = Buffer.from(password);
-      const b = Buffer.from(record.value);
-      valid = a.length === b.length && crypto.timingSafeEqual(a, b);
+      valid = verifyPlainSecretTimingSafe(password, record.value);
     }
   }
 
@@ -525,6 +628,10 @@ app.post('/api/admin/login', loginLimiter, (req, res) => {
   }
 
   const token = signAdminToken(email);
+  if (!token) {
+    return res.status(503).json({ error: 'Admin authentication is not configured on the server' });
+  }
+
   return res.json({
     ok: true,
     token,

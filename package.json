@@ -8,6 +8,7 @@
     "dev:api": "node server/dev.js",
     "dev:web": "vite",
     "db:migrate": "node scripts/migrate.js",
+    "admin:hash": "node scripts/hash-admin.js",
     "build": "vite build",
     "preview": "vite preview"
   },
