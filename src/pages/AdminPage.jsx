@@ -1,14 +1,15 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Check, Lock, LogOut, MapPin, RefreshCw, ShieldCheck, Trash2 } from 'lucide-react';
 import Navbar from '../components/common/Navbar';
+import Footer from '../components/common/Footer';
 import FacultyAvatar from '../components/common/FacultyAvatar';
 import {
   adminLogin,
+  adminLogout,
   approveSubmission,
   fetchAdminMe,
   fetchPendingSubmissions,
   rejectSubmission,
-  setAdminToken,
 } from '../utils/api';
 
 export default function AdminPage() {
@@ -65,8 +66,8 @@ export default function AdminPage() {
     }
   };
 
-  const handleLogout = () => {
-    setAdminToken('');
+  const handleLogout = async () => {
+    await adminLogout();
     setAdminEmail('');
     setSubmissions([]);
     setNotice('');
@@ -294,6 +295,7 @@ export default function AdminPage() {
           </section>
         )}
       </main>
+      <Footer />
     </div>
   );
 }

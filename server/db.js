@@ -55,6 +55,28 @@ export function mapFacultyRow(row) {
   };
 }
 
+export function mapDirectoryRow(row) {
+  return {
+    id: row.id,
+    name: row.name,
+    shortName: row.short_name,
+    initials: row.initials,
+    avatarGradient: row.avatar_gradient,
+    designation: row.designation,
+    department: row.department,
+    departmentFull: row.department_full,
+    building: row.building,
+    floor: row.floor,
+    cabin: row.cabin,
+    cabinShort: row.cabin_short,
+    availability: row.availability,
+    isAvailable: row.is_available,
+    verified: row.verified,
+    photo: row.photo,
+    tags: Array.isArray(row.tags) ? row.tags : [],
+  };
+}
+
 export async function runMigrations(targetPool) {
   await targetPool.query(`
     CREATE TABLE IF NOT EXISTS faculty (
@@ -106,6 +128,13 @@ export async function runMigrations(targetPool) {
       key TEXT PRIMARY KEY,
       count INTEGER NOT NULL,
       reset_at TIMESTAMPTZ NOT NULL
+    );
+  `);
+
+  await targetPool.query(`
+    CREATE TABLE IF NOT EXISTS revoked_tokens (
+      jti TEXT PRIMARY KEY,
+      expires_at TIMESTAMPTZ NOT NULL
     );
   `);
 
@@ -188,4 +217,28 @@ export async function consumeRateLimit(key, windowMs) {
   }
 
   return rows[0]?.count ?? 1;
+}
+
+export async function revokeTokenJti(jti, expiresAtMs) {
+  await ensureDbReady();
+  const pool = getPool();
+  await pool.query(
+    `INSERT INTO revoked_tokens (jti, expires_at)
+     VALUES ($1, to_timestamp($2 / 1000.0))
+     ON CONFLICT (jti) DO NOTHING`,
+    [jti, expiresAtMs]
+  );
+  if (Math.random() < 0.05) {
+    pool.query('DELETE FROM revoked_tokens WHERE expires_at <= now()').catch(() => {});
+  }
+}
+
+export async function isTokenJtiRevoked(jti) {
+  await ensureDbReady();
+  const pool = getPool();
+  const { rows } = await pool.query(
+    'SELECT 1 FROM revoked_tokens WHERE jti = $1 AND expires_at > now() LIMIT 1',
+    [jti]
+  );
+  return rows.length > 0;
 }

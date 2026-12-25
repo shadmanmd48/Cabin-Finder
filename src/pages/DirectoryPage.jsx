@@ -11,6 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import Navbar from '../components/common/Navbar';
+import Footer from '../components/common/Footer';
 import FacultyAvatar from '../components/common/FacultyAvatar';
 import { BUILDINGS, DEPARTMENTS, FACULTY_LIST } from '../data/facultyData';
 import { createFaculty, fetchFacultyList } from '../utils/api';
@@ -57,6 +58,7 @@ export default function DirectoryPage() {
     email: '',
     about: '',
     tags: '',
+    website: '',
   });
 
   useEffect(() => {
@@ -165,6 +167,7 @@ export default function DirectoryPage() {
           email: '',
           about: '',
           tags: '',
+          website: '',
         });
       }
     } catch (err) {
@@ -538,6 +541,20 @@ export default function DirectoryPage() {
             </div>
 
             <form onSubmit={handleUploadSubmit} className="mt-4 flex flex-col gap-3.5">
+              {/* Hidden honeypot field for automated bot filtering */}
+              <div className="absolute -left-[9999px] opacity-0 pointer-events-none" aria-hidden="true">
+                <label htmlFor="hp-website">Website</label>
+                <input
+                  id="hp-website"
+                  type="text"
+                  name="website"
+                  tabIndex={-1}
+                  autoComplete="off"
+                  value={uploadForm.website}
+                  onChange={(e) => setUploadForm((f) => ({ ...f, website: e.target.value }))}
+                />
+              </div>
+
               {uploadError && (
                 <div className="rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-xs text-red-700">
                   {uploadError}
@@ -685,6 +702,7 @@ export default function DirectoryPage() {
           </div>
         </div>
       )}
+      <Footer />
     </div>
   );
 }

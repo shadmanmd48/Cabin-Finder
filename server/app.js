@@ -2,7 +2,15 @@ import crypto from 'node:crypto';
 import { promisify } from 'node:util';
 import express from 'express';
 import { BUILDINGS, DEPARTMENTS } from '../src/data/facultyData.js';
-import { consumeRateLimit, ensureDbReady, getPool, mapFacultyRow } from './db.js';
+import {
+  consumeRateLimit,
+  ensureDbReady,
+  getPool,
+  isTokenJtiRevoked,
+  mapDirectoryRow,
+  mapFacultyRow,
+  revokeTokenJti,
+} from './db.js';
 
 const scryptAsync = promisify(crypto.scrypt);
 const app = express();
@@ -24,7 +32,55 @@ app.use((req, res, next) => {
 const EPHEMERAL_FALLBACK_SECRET = crypto.randomBytes(32).toString('hex');
 const MAX_PASSWORD_LENGTH = 128;
 const MAX_MEMORY_RATE_BUCKETS = 2000;
+const MAX_MEMORY_REVOKED = 2000;
+const ALLOWED_BUILDINGS = new Set(BUILDINGS.map((b) => b.name));
+const ALLOWED_DEPARTMENTS = new Set(DEPARTMENTS);
 const rateLimitStore = new Map();
+const revokedTokenStore = new Map();
+
+function maskEmail(email) {
+  const [local = '', domain = ''] = String(email || '').split('@');
+  if (!local || !domain) return 'unknown';
+  return `${local[0]}***@${domain}`;
+}
+
+function auditLog(event, meta = {}, level = 'info') {
+  const entry = JSON.stringify({
+    ts: new Date().toISOString(),
+    event,
+    ...meta,
+  });
+  if (level === 'warn') {
+    console.warn(`[audit] ${entry}`);
+  } else {
+    console.info(`[audit] ${entry}`);
+  }
+}
+
+function cleanText(value, maxLen, allowNewlines = false) {
+  const raw = String(value ?? '');
+  const stripped = allowNewlines
+    ? raw.replace(/[\u0000-\u0009\u000B-\u001F\u007F]/g, '')
+    : raw.replace(/[\u0000-\u001F\u007F]/g, ' ');
+  return stripped.trim().slice(0, maxLen);
+}
+
+async function verifyTurnstileIfConfigured(token, ip) {
+  const secret = String(process.env.TURNSTILE_SECRET_KEY || '').trim();
+  if (!secret) return true;
+  if (!token || typeof token !== 'string') return false;
+  try {
+    const body = new URLSearchParams({ secret, response: token, remoteip: ip });
+    const resp = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
+      method: 'POST',
+      body,
+    });
+    const data = await resp.json();
+    return Boolean(data?.success);
+  } catch {
+    return false;
+  }
+}
 
 function isProductionEnv() {
   return process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL);
@@ -174,6 +230,7 @@ function signAdminToken(email) {
   const payload = Buffer.from(
     JSON.stringify({
       email,
+      jti: crypto.randomBytes(16).toString('hex'),
       exp: Date.now() + 1000 * 60 * 60 * 24 * 7,
     })
   ).toString('base64url');
@@ -205,7 +262,44 @@ function verifyAdminToken(token) {
   }
 }
 
-function requireAdmin(req, res, next) {
+async function isRevokedToken(jti) {
+  if (!jti) return false;
+  const now = Date.now();
+  const memExp = revokedTokenStore.get(jti);
+  if (memExp && memExp > now) return true;
+  if (process.env.DATABASE_URL) {
+    try {
+      return await isTokenJtiRevoked(jti);
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+async function revokeSessionToken(jti, expMs) {
+  if (!jti) return;
+  const now = Date.now();
+  if (revokedTokenStore.size >= MAX_MEMORY_REVOKED) {
+    for (const [key, exp] of revokedTokenStore.entries()) {
+      if (exp <= now) revokedTokenStore.delete(key);
+    }
+    if (revokedTokenStore.size >= MAX_MEMORY_REVOKED) {
+      const firstKey = revokedTokenStore.keys().next().value;
+      if (firstKey) revokedTokenStore.delete(firstKey);
+    }
+  }
+  revokedTokenStore.set(jti, expMs || now + 1000 * 60 * 60 * 24 * 7);
+  if (process.env.DATABASE_URL) {
+    try {
+      await revokeTokenJti(jti, expMs || now + 1000 * 60 * 60 * 24 * 7);
+    } catch (err) {
+      console.error('[auth] failed to persist revoked token:', err);
+    }
+  }
+}
+
+async function requireAdmin(req, res, next) {
   const admins = getAdminMap();
   if (admins.size === 0 || !getTokenSecret()) {
     return res.status(503).json({ error: 'Admin authentication is not configured on the server' });
@@ -213,7 +307,7 @@ function requireAdmin(req, res, next) {
   const auth = req.headers.authorization || '';
   const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
   const session = verifyAdminToken(token);
-  if (!session || !admins.has(session.email.toLowerCase())) {
+  if (!session || !admins.has(session.email.toLowerCase()) || (await isRevokedToken(session.jti))) {
     return res.status(401).json({ error: 'Admin authentication required' });
   }
   req.admin = session;
@@ -295,11 +389,12 @@ app.get('/api/health', async (_req, res) => {
       timestamp: new Date().toISOString(),
     });
   } catch (err) {
-    res.status(500).json({ status: 'error', error: err.message });
+    console.error('[api/health]', err);
+    res.status(500).json({ status: 'error', error: 'Service temporarily unavailable' });
   }
 });
 
-app.get('/api/neon/status', async (_req, res) => {
+app.get('/api/neon/status', requireAdmin, async (_req, res) => {
   const status = {
     branch: process.env.NEON_BRANCH || null,
     branchId: process.env.NEON_BRANCH_ID || null,
@@ -327,7 +422,8 @@ app.get('/api/neon/status', async (_req, res) => {
     status.postgres.ok = true;
     status.postgres.facultyCount = rows[0].faculty_count;
   } catch (err) {
-    status.postgres.error = err.message;
+    console.error('[api/neon/status:postgres]', err);
+    status.postgres.error = 'Database check failed';
   }
 
   if (status.auth.configured) {
@@ -336,7 +432,8 @@ app.get('/api/neon/status', async (_req, res) => {
       status.auth.ok = authRes.ok;
       status.auth.httpStatus = authRes.status;
     } catch (err) {
-      status.auth.error = err.message;
+      console.error('[api/neon/status:auth]', err);
+      status.auth.error = 'Auth endpoint check failed';
     }
   }
 
@@ -349,7 +446,8 @@ app.get('/api/neon/status', async (_req, res) => {
       status.functions.ok = fnRes.ok;
       status.functions.response = await fnRes.text();
     } catch (err) {
-      status.functions.error = err.message;
+      console.error('[api/neon/status:functions]', err);
+      status.functions.error = 'Function check failed';
     }
   }
 
@@ -362,75 +460,105 @@ app.get('/api/faculty', async (req, res) => {
     const { rows } = await getPool().query(
       "SELECT * FROM faculty WHERE status = 'approved' ORDER BY created_at ASC, name ASC"
     );
-    const allFaculty = rows.map(mapFacultyRow);
+    const allFaculty = rows.map(mapDirectoryRow);
     const { q, dept, building, available } = req.query;
-    const faculty = filterFacultyList(allFaculty, { q, dept, building, available });
+    const filtered = filterFacultyList(allFaculty, { q, dept, building, available });
+
+    const limit = Math.min(Math.max(parseInt(String(req.query.limit || ''), 10) || 100, 1), 200);
+    const offset = Math.max(parseInt(String(req.query.offset || ''), 10) || 0, 0);
+    const faculty = filtered.slice(offset, offset + limit);
 
     res.json({
       faculty,
-      total: faculty.length,
+      total: filtered.length,
+      limit,
+      offset,
+      hasMore: offset + faculty.length < filtered.length,
       departments: DEPARTMENTS,
       buildings: BUILDINGS,
     });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[api/faculty:get]', err);
+    res.status(500).json({ error: 'Internal server error' });
   }
 });
 
 app.post('/api/faculty', submitLimiter, async (req, res) => {
   try {
-    await ensureDbReady();
     const body = req.body || {};
 
-    const name = String(body.name || '').trim();
-    const designation = String(body.designation || 'Assistant Professor').trim();
-    const department = String(body.department || '').trim().toUpperCase();
-    const building = String(body.building || '').trim();
-    const floor = String(body.floor || '').trim();
-    const rawCabin = String(body.cabin || '').trim();
+    if (String(body.website || '').trim().length > 0) {
+      return res.status(400).json({ error: 'Invalid submission' });
+    }
 
-    if (!name || !department || !building || !floor || !rawCabin) {
+    const turnstileOk = await verifyTurnstileIfConfigured(body.turnstileToken, getClientIp(req));
+    if (!turnstileOk) {
+      return res.status(400).json({ error: 'Bot verification failed. Please try again.' });
+    }
+
+    const name = cleanText(body.name, 120);
+    const designation = cleanText(body.designation || 'Assistant Professor', 80) || 'Assistant Professor';
+    const department = cleanText(body.department, 20).toUpperCase();
+    const building = cleanText(body.building, 60);
+    const floor = cleanText(body.floor, 40);
+    const rawCabin = cleanText(body.cabin, 40);
+
+    if (!name || name.length < 2 || !department || !building || !floor || !rawCabin) {
       return res.status(400).json({
-        error: 'name, department, building, floor, and cabin are required',
+        error: 'Valid name (2+ characters), department, building, floor, and cabin are required',
       });
     }
 
+    if (!ALLOWED_DEPARTMENTS.has(department)) {
+      return res.status(400).json({ error: 'Please select a valid department' });
+    }
+
+    if (!ALLOWED_BUILDINGS.has(building)) {
+      return res.status(400).json({ error: 'Please select a valid campus building' });
+    }
+
+    const phone = cleanText(body.phone, 25);
+    if (phone && !/^[+0-9()\s-]{5,25}$/.test(phone)) {
+      return res.status(400).json({ error: 'Please enter a valid phone number' });
+    }
+
+    const email = cleanText(body.email, 120);
+    if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return res.status(400).json({ error: 'Please enter a valid email address' });
+    }
+
+    await ensureDbReady();
+
     const cabin = /^cabin\s+/i.test(rawCabin) ? rawCabin : `Cabin ${rawCabin}`;
     const cabinShort = rawCabin.replace(/^cabin\s+/i, '').trim();
-    const baseId = slugifyName(name);
+    const baseId = slugifyName(name).slice(0, 80);
 
     const pool = getPool();
-    const existing = await pool.query('SELECT id FROM faculty WHERE id = $1', [baseId]);
-    const id = existing.rows.length > 0 ? `${baseId}-${Date.now().toString(36).slice(-4)}` : baseId;
-
     const initials = buildInitials(name);
     const shortName = buildShortName(name);
     const avatarGradient = AVATAR_GRADIENTS[name.length % AVATAR_GRADIENTS.length];
-    const departmentFull = String(
-      body.departmentFull || `Department of ${department} · ${department}`
-    ).trim();
-    const availability = String(
-      body.availability || 'Available now · Mon to Fri, 10:00 AM to 4:00 PM'
-    ).trim();
-    const phone = String(body.phone || '').trim();
-    const email = String(body.email || '').trim();
-    const about = String(
-      body.about || `${designation} in ${department} at ${building}, ${floor}.`
-    ).trim();
+    const departmentFull =
+      cleanText(body.departmentFull, 140) || `Department of ${department} · ${department}`;
+    const availability =
+      cleanText(body.availability, 120) || 'Available now · Mon to Fri, 10:00 AM to 4:00 PM';
+    const about =
+      cleanText(body.about, 500) || `${designation} in ${department} at ${building}, ${floor}.`;
 
-    const tags = Array.isArray(body.tags)
-      ? body.tags.map((t) => String(t).trim()).filter(Boolean)
-      : String(body.tags || '')
-          .split(',')
-          .map((t) => t.trim())
-          .filter(Boolean);
+    const rawTags = Array.isArray(body.tags)
+      ? body.tags
+      : String(body.tags || '').split(',');
+    const tags = rawTags
+      .map((t) => cleanText(t, 40))
+      .filter(Boolean)
+      .slice(0, 10);
 
-    const directions = Array.isArray(body.directions)
-      ? body.directions.map((d) => String(d).trim()).filter(Boolean)
-      : String(body.directions || '')
-          .split('\n')
-          .map((d) => d.trim())
-          .filter(Boolean);
+    const rawDirections = Array.isArray(body.directions)
+      ? body.directions
+      : String(body.directions || '').split('\n');
+    const directions = rawDirections
+      .map((d) => cleanText(d, 200))
+      .filter(Boolean)
+      .slice(0, 10);
 
     const finalDirections =
       directions.length > 0
@@ -446,63 +574,87 @@ app.post('/api/faculty', submitLimiter, async (req, res) => {
       year: 'numeric',
     });
 
-    const { rows } = await pool.query(
-      `INSERT INTO faculty (
-        id, name, short_name, initials, avatar_gradient, designation,
-        department, department_full, building, floor, cabin, cabin_short,
-        availability, is_available, verified, phone, email, photo, about,
-        tags, directions, publications, total_publications, status
-      ) VALUES (
-        $1, $2, $3, $4, $5, $6,
-        $7, $8, $9, $10, $11, $12,
-        $13, $14, $15, $16, $17, $18, $19,
-        $20::jsonb, $21::jsonb, $22::jsonb, $23, 'pending'
-      ) RETURNING *`,
-      [
-        id,
-        name,
-        shortName,
-        initials,
-        avatarGradient,
-        designation,
-        department,
-        departmentFull,
-        building,
-        floor,
-        cabin,
-        cabinShort,
-        availability,
-        body.isAvailable !== false,
-        `Last verified: ${todayLabel}`,
-        phone,
-        email,
-        '',
-        about,
-        JSON.stringify(tags),
-        JSON.stringify(finalDirections),
-        JSON.stringify([]),
-        0,
-      ]
-    );
+    const existing = await pool.query('SELECT id FROM faculty WHERE id = $1', [baseId]);
+    let candidateId =
+      existing.rows.length > 0
+        ? `${baseId}-${crypto.randomBytes(2).toString('hex')}`
+        : baseId;
+
+    let insertedRow = null;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        const { rows } = await pool.query(
+          `INSERT INTO faculty (
+            id, name, short_name, initials, avatar_gradient, designation,
+            department, department_full, building, floor, cabin, cabin_short,
+            availability, is_available, verified, phone, email, photo, about,
+            tags, directions, publications, total_publications, status
+          ) VALUES (
+            $1, $2, $3, $4, $5, $6,
+            $7, $8, $9, $10, $11, $12,
+            $13, $14, $15, $16, $17, $18, $19,
+            $20::jsonb, $21::jsonb, $22::jsonb, $23, 'pending'
+          ) RETURNING *`,
+          [
+            candidateId,
+            name,
+            shortName,
+            initials,
+            avatarGradient,
+            designation,
+            department,
+            departmentFull,
+            building,
+            floor,
+            cabin,
+            cabinShort,
+            availability,
+            body.isAvailable !== false,
+            `Last verified: ${todayLabel}`,
+            phone,
+            email,
+            '',
+            about,
+            JSON.stringify(tags),
+            JSON.stringify(finalDirections),
+            JSON.stringify([]),
+            0,
+          ]
+        );
+        insertedRow = rows[0];
+        break;
+      } catch (err) {
+        if (err?.code === '23505' && attempt < 2) {
+          candidateId = `${baseId}-${crypto.randomBytes(2).toString('hex')}`;
+          continue;
+        }
+        throw err;
+      }
+    }
 
     return res.status(201).json({
       ok: true,
       status: 'pending',
       message: 'Submitted for admin review',
-      faculty: mapFacultyRow(rows[0]),
+      faculty: mapFacultyRow(insertedRow),
     });
   } catch (err) {
-    return res.status(500).json({ error: err.message });
+    console.error('[api/faculty:post]', err);
+    return res.status(500).json({ error: 'Internal server error' });
   }
 });
 
 app.get('/api/faculty/:id', async (req, res) => {
+  const facultyId = String(req.params.id || '').trim();
+  if (!/^[a-z0-9-]{1,120}$/i.test(facultyId)) {
+    return res.status(404).json({ error: 'Faculty member not found' });
+  }
   try {
     await ensureDbReady();
     const pool = getPool();
     const { rows } = await pool.query(
       "SELECT * FROM faculty WHERE id = $1 AND status = 'approved'",
-      [req.params.id]
+      [facultyId]
     );
     if (rows.length === 0) {
       return res.status(404).json({ error: 'Faculty member not found' });
@@ -520,11 +672,12 @@ app.get('/api/faculty/:id', async (req, res) => {
 
     return res.json({
       faculty,
-      related: relatedRes.rows.map(mapFacultyRow),
+      related: relatedRes.rows.map(mapDirectoryRow),
       reports: reportsRes.rows,
     });
   } catch (err) {
-    return res.status(500).json({ error: err.message });
+    console.error('[api/faculty/:id:get]', err);
+    return res.status(500).json({ error: 'Internal server error' });
   }
 });
 
@@ -541,7 +694,8 @@ app.get('/api/buildings', async (_req, res) => {
     }));
     res.json({ buildings });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[api/buildings:get]', err);
+    res.status(500).json({ error: 'Internal server error' });
   }
 });
 
@@ -558,37 +712,46 @@ app.get('/api/departments', async (_req, res) => {
     }));
     res.json({ departments });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[api/departments:get]', err);
+    res.status(500).json({ error: 'Internal server error' });
   }
 });
 
 app.post('/api/faculty/:id/report', reportLimiter, async (req, res) => {
+  const facultyId = String(req.params.id || '').trim();
+  if (!/^[a-z0-9-]{1,120}$/i.test(facultyId)) {
+    return res.status(404).json({ error: 'Faculty member not found' });
+  }
+  if (String(req.body?.website || '').trim().length > 0) {
+    return res.status(400).json({ error: 'Invalid submission' });
+  }
   try {
     await ensureDbReady();
     const pool = getPool();
     const existing = await pool.query(
       "SELECT id FROM faculty WHERE id = $1 AND status = 'approved'",
-      [req.params.id]
+      [facultyId]
     );
     if (existing.rows.length === 0) {
       return res.status(404).json({ error: 'Faculty member not found' });
     }
 
     const type = req.body?.type === 'moved' ? 'moved' : 'verified';
-    const note = typeof req.body?.note === 'string' ? req.body.note.trim().slice(0, 240) : '';
+    const note = cleanText(req.body?.note, 240);
 
     const { rows } = await pool.query(
       'INSERT INTO cabin_reports (faculty_id, type, note) VALUES ($1, $2, $3) RETURNING type, note, reported_at AS "reportedAt"',
-      [req.params.id, type, note]
+      [facultyId, type, note]
     );
 
     return res.status(201).json({
       ok: true,
-      id: req.params.id,
+      id: facultyId,
       report: rows[0],
     });
   } catch (err) {
-    return res.status(500).json({ error: err.message });
+    console.error('[api/faculty/:id/report:post]', err);
+    return res.status(500).json({ error: 'Internal server error' });
   }
 });
 
@@ -603,13 +766,16 @@ app.post('/api/admin/login', loginLimiter, async (req, res) => {
 
   const email = String(req.body?.email || '').trim().toLowerCase();
   const password = req.body?.password;
+  const ip = getClientIp(req);
 
   if (!email || typeof password !== 'string' || password.length === 0 || password.length > MAX_PASSWORD_LENGTH) {
+    auditLog('admin_login_failed', { email: maskEmail(email), ip, reason: 'invalid_input' }, 'warn');
     return res.status(401).json({ error: 'Invalid admin email or password' });
   }
 
   const accountKey = `login-acct:${crypto.createHash('sha256').update(email).digest('hex').slice(0, 24)}`;
   if (await isRateLimited(accountKey, 10, 15 * 60 * 1000)) {
+    auditLog('admin_login_rate_limited', { email: maskEmail(email), ip }, 'warn');
     return res.status(429).json({ error: 'Too many login attempts for this account. Please try again later.' });
   }
 
@@ -624,6 +790,7 @@ app.post('/api/admin/login', loginLimiter, async (req, res) => {
   }
 
   if (!valid) {
+    auditLog('admin_login_failed', { email: maskEmail(email), ip, reason: 'bad_credentials' }, 'warn');
     return res.status(401).json({ error: 'Invalid admin email or password' });
   }
 
@@ -632,11 +799,18 @@ app.post('/api/admin/login', loginLimiter, async (req, res) => {
     return res.status(503).json({ error: 'Admin authentication is not configured on the server' });
   }
 
+  auditLog('admin_login_success', { email: maskEmail(email), ip });
   return res.json({
     ok: true,
     token,
     admin: { email },
   });
+});
+
+app.post('/api/admin/logout', requireAdmin, async (req, res) => {
+  await revokeSessionToken(req.admin.jti, req.admin.exp);
+  auditLog('admin_logout', { email: maskEmail(req.admin.email), ip: getClientIp(req) });
+  return res.json({ ok: true });
 });
 
 app.get('/api/admin/me', requireAdmin, (req, res) => {
@@ -654,39 +828,60 @@ app.get('/api/admin/submissions', requireAdmin, async (_req, res) => {
       total: rows.length,
     });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[api/admin/submissions:get]', err);
+    res.status(500).json({ error: 'Internal server error' });
   }
 });
 
 app.post('/api/admin/submissions/:id/approve', requireAdmin, async (req, res) => {
-  try {
-    await ensureDbReady();
-    const { rows } = await getPool().query(
-      "UPDATE faculty SET status = 'approved' WHERE id = $1 RETURNING *",
-      [req.params.id]
-    );
-    if (rows.length === 0) {
-      return res.status(404).json({ error: 'Submission not found' });
-    }
-    return res.json({ ok: true, faculty: mapFacultyRow(rows[0]) });
-  } catch (err) {
-    return res.status(500).json({ error: err.message });
+  const facultyId = String(req.params.id || '').trim();
+  if (!/^[a-z0-9-]{1,120}$/i.test(facultyId)) {
+    return res.status(404).json({ error: 'Pending submission not found' });
   }
-});
-
-app.post('/api/admin/submissions/:id/reject', requireAdmin, async (req, res) => {
   try {
     await ensureDbReady();
     const { rows } = await getPool().query(
-      "DELETE FROM faculty WHERE id = $1 AND status = 'pending' RETURNING id",
-      [req.params.id]
+      "UPDATE faculty SET status = 'approved' WHERE id = $1 AND status = 'pending' RETURNING *",
+      [facultyId]
     );
     if (rows.length === 0) {
       return res.status(404).json({ error: 'Pending submission not found' });
     }
+    auditLog('admin_approve', {
+      email: maskEmail(req.admin.email),
+      facultyId,
+      ip: getClientIp(req),
+    });
+    return res.json({ ok: true, faculty: mapFacultyRow(rows[0]) });
+  } catch (err) {
+    console.error('[api/admin/approve]', err);
+    return res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+app.post('/api/admin/submissions/:id/reject', requireAdmin, async (req, res) => {
+  const facultyId = String(req.params.id || '').trim();
+  if (!/^[a-z0-9-]{1,120}$/i.test(facultyId)) {
+    return res.status(404).json({ error: 'Pending submission not found' });
+  }
+  try {
+    await ensureDbReady();
+    const { rows } = await getPool().query(
+      "DELETE FROM faculty WHERE id = $1 AND status = 'pending' RETURNING id",
+      [facultyId]
+    );
+    if (rows.length === 0) {
+      return res.status(404).json({ error: 'Pending submission not found' });
+    }
+    auditLog('admin_reject', {
+      email: maskEmail(req.admin.email),
+      facultyId,
+      ip: getClientIp(req),
+    });
     return res.json({ ok: true, id: rows[0].id });
   } catch (err) {
-    return res.status(500).json({ error: err.message });
+    console.error('[api/admin/reject]', err);
+    return res.status(500).json({ error: 'Internal server error' });
   }
 });
 

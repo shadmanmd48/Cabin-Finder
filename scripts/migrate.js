@@ -15,7 +15,7 @@ const pool = new pg.Pool({
   connectionString,
   max: 2,
   ssl: connectionString.includes('sslmode=require')
-    ? { rejectUnauthorized: false }
+    ? { rejectUnauthorized: true }
     : undefined,
 });
 
