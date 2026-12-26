@@ -13,34 +13,59 @@ import {
   Share2,
 } from 'lucide-react';
 import Navbar from '../components/common/Navbar';
+import Footer from '../components/common/Footer';
 import FacultyAvatar from '../components/common/FacultyAvatar';
-import { FACULTY_LIST, getFacultyById } from '../data/facultyData';
+import { FACULTY_LIST } from '../data/facultyData';
 import { fetchFacultyDetail, reportCabinStatus } from '../utils/api';
 import { isSaved, toggleSaved } from '../utils/storage';
 
 export default function FacultyDetailPage() {
   const { id } = useParams();
-  const [faculty, setFaculty] = useState(() => getFacultyById(id));
+  const localMatch = FACULTY_LIST.find((f) => f.id === id) || null;
+  const [faculty, setFaculty] = useState(localMatch);
+  const [relatedFaculty, setRelatedFaculty] = useState(() =>
+    localMatch ? FACULTY_LIST.filter((item) => item.id !== localMatch.id).slice(0, 4) : []
+  );
+  const [loading, setLoading] = useState(() => !localMatch);
+  const [notFound, setNotFound] = useState(false);
   const [verifying, setVerifying] = useState(false);
 
-  const [saved, setSaved] = useState(() => isSaved(faculty.id));
+  const [saved, setSaved] = useState(() => (localMatch ? isSaved(localMatch.id) : false));
   const [showDirections, setShowDirections] = useState(false);
   const [toastMsg, setToastMsg] = useState('');
 
   useEffect(() => {
     let active = true;
-    const local = getFacultyById(id);
+    const local = FACULTY_LIST.find((f) => f.id === id) || null;
     setFaculty(local);
-    setSaved(isSaved(local.id));
+    setRelatedFaculty(
+      local ? FACULTY_LIST.filter((item) => item.id !== local.id).slice(0, 4) : []
+    );
+    setSaved(local ? isSaved(local.id) : false);
+    setNotFound(false);
+    setLoading(!local);
     setShowDirections(false);
-    document.title = `${local.name} — SRM Faculty Finder`;
+    document.title = local ? `${local.name} — SRM Faculty Finder` : 'Faculty Cabin — SRM Faculty Finder';
 
-    fetchFacultyDetail(id).then((data) => {
-      if (active && data?.faculty) {
+    fetchFacultyDetail(id)
+      .then((data) => {
+        if (!active) return;
+        if (data?.notFound || !data?.faculty) {
+          setFaculty(null);
+          setNotFound(true);
+          document.title = 'Faculty Not Found — SRM Faculty Finder';
+          return;
+        }
         setFaculty(data.faculty);
+        setSaved(isSaved(data.faculty.id));
+        if (Array.isArray(data.related)) {
+          setRelatedFaculty(data.related);
+        }
         document.title = `${data.faculty.name} — SRM Faculty Finder`;
-      }
-    });
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
 
     return () => {
       active = false;
@@ -54,13 +79,14 @@ export default function FacultyDetailPage() {
   }, [toastMsg]);
 
   const handleBookmark = () => {
+    if (!faculty) return;
     const nowSaved = toggleSaved(faculty.id);
     setSaved(nowSaved);
     setToastMsg(nowSaved ? `Saved ${faculty.shortName}` : 'Removed from saved');
   };
 
   const handleVerifyCabin = async () => {
-    if (verifying) return;
+    if (verifying || !faculty) return;
     setVerifying(true);
     try {
       await reportCabinStatus(faculty.id, 'verified');
@@ -73,6 +99,7 @@ export default function FacultyDetailPage() {
   };
 
   const handleShare = () => {
+    if (!faculty) return;
     const shareText = `${faculty.name} — ${faculty.building}, ${faculty.floor}, ${faculty.cabin}`;
     if (navigator.share) {
       navigator.share({ title: faculty.name, text: shareText, url: window.location.href }).catch(() => {});
@@ -85,6 +112,43 @@ export default function FacultyDetailPage() {
       setToastMsg(shareText);
     }
   };
+
+  if (loading && !faculty) {
+    return (
+      <div className="min-h-screen directory-gradient text-text-primary flex flex-col overflow-x-hidden">
+        <Navbar variant="sky" />
+        <main className="flex-1 max-w-5xl mx-auto w-full px-4 sm:px-6 py-12">
+          <div className="rounded-2xl bg-white border border-sky-100 p-10 text-center text-sm text-text-secondary">
+            Loading faculty cabin details...
+          </div>
+        </main>
+        <Footer />
+      </div>
+    );
+  }
+
+  if (notFound || !faculty) {
+    return (
+      <div className="min-h-screen directory-gradient text-text-primary flex flex-col overflow-x-hidden">
+        <Navbar variant="sky" />
+        <main className="flex-1 max-w-5xl mx-auto w-full px-4 sm:px-6 py-12">
+          <div className="rounded-2xl bg-white border border-sky-100 p-10 text-center flex flex-col items-center gap-4">
+            <h1 className="text-xl font-semibold text-ink-navy">Faculty member not found</h1>
+            <p className="text-sm text-text-secondary">
+              This cabin profile may be pending admin review or no longer listed.
+            </p>
+            <Link
+              to="/directory"
+              className="min-h-[44px] px-5 rounded-xl bg-ink-navy text-white inline-flex items-center text-sm font-medium hover:bg-primary transition-colors"
+            >
+              Back to directory
+            </Link>
+          </div>
+        </main>
+        <Footer />
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen directory-gradient text-text-primary flex flex-col overflow-x-hidden">
@@ -324,7 +388,7 @@ export default function FacultyDetailPage() {
                 </Link>
               </div>
               <div className="flex flex-col gap-2">
-                {FACULTY_LIST.filter((item) => item.id !== faculty.id).map((item) => (
+                {relatedFaculty.map((item) => (
                   <Link
                     key={item.id}
                     to={`/faculty/${item.id}`}
@@ -361,6 +425,7 @@ export default function FacultyDetailPage() {
           {toastMsg}
         </div>
       )}
+      <Footer />
     </div>
   );
 }

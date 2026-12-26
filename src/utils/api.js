@@ -60,6 +60,9 @@ export async function createFaculty(payload) {
 export async function fetchFacultyDetail(id) {
   try {
     const res = await fetch(`/api/faculty/${encodeURIComponent(id)}`);
+    if (res.status === 404) {
+      return { faculty: null, notFound: true, related: [], reports: [] };
+    }
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     if (data.faculty) {
@@ -67,6 +70,10 @@ export async function fetchFacultyDetail(id) {
     }
   } catch {
     // Fallback to bundled data if API is unavailable
+  }
+  const hasLocalMatch = FACULTY_LIST.some((f) => f.id === id);
+  if (!hasLocalMatch && id) {
+    return { faculty: null, notFound: true, related: [], reports: [] };
   }
   const fallback = getFacultyById(id);
   return {
@@ -98,6 +105,22 @@ export async function adminLogin(email, password) {
   }
   setAdminToken(data.token);
   return data;
+}
+
+export async function adminLogout() {
+  const token = getAdminToken();
+  try {
+    if (token) {
+      await fetch('/api/admin/logout', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+    }
+  } catch {
+    // Always clear client token even if network fails
+  } finally {
+    setAdminToken('');
+  }
 }
 
 export async function fetchAdminMe() {
